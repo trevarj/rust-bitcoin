@@ -67,3 +67,29 @@ fn arbitrary_expressions_roundtrip() {
     assert!(saw_x_only, "no x-only public key generated");
     assert!(saw_xpub, "no extended public key generated");
 }
+
+#[cfg(feature = "arbitrary")]
+#[test]
+fn arbitrary_definite_expressions_preserve_derivability() {
+    use arbitrary::{Arbitrary, Unstructured};
+    use bitcoin_key_expression::{
+        DefinitePublicKeyExpression, DerivedPublicKey, KeyExpressionWildcard,
+    };
+
+    let mut saw_xpub = false;
+    for offset in 0..=u8::MAX {
+        let bytes: [u8; 256] = std::array::from_fn(|i| (i as u8).wrapping_add(offset));
+        let Ok(definite) = DefinitePublicKeyExpression::arbitrary(&mut Unstructured::new(&bytes))
+        else {
+            continue;
+        };
+        let expr = definite.as_expression();
+        assert_eq!(expr.wildcard(), KeyExpressionWildcard::None);
+        if let PublicKeyExpression::Xpub { key, derivation_path, .. } = expr {
+            let derived = key.derive_from_path(derivation_path).unwrap().to_public_key();
+            assert_eq!(definite.public_key(), DerivedPublicKey::Full(derived.into()));
+            saw_xpub = true;
+        }
+    }
+    assert!(saw_xpub, "no definite extended public key generated");
+}

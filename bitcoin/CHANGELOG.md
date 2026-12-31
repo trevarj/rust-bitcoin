@@ -14,6 +14,8 @@
   construction, and `to_parts` for raw-key access (or `to_public_key` for the public-key wrapper).
 - BIP-0380: Support `xpub` and `tpub` in `key_expression::PublicKeyExpression`, including derivation
   steps and an optional wildcard.
+- BIP-0380: Resolve fixed and ranged keys with `key_expression::DefinitePublicKeyExpression`,
+  preserving the indexed expression, public key representation, and origin information.
 
 ## [0.33.0-beta] - 2026-02-17
 

@@ -7,6 +7,8 @@
 //!
 //! [BIP-0380]: <https://github.com/bitcoin/bips/blob/master/bip-0380.mediawiki>
 
+mod definite;
+
 use core::fmt;
 use core::str::FromStr;
 
@@ -15,6 +17,9 @@ use arbitrary::{Arbitrary, Unstructured};
 use crypto::key::LegacyPublicKey;
 use crypto::secp256k1::XOnlyPublicKey;
 
+pub use self::definite::{
+    DefinitePublicKeyExpression, DerivedPublicKey, ResolvePublicKeyExpressionError,
+};
 pub use self::error::ParsePublicKeyExpressionError;
 use crate::bip32::{ChildNumber, KeyOrigin, RelativeDerivationPath, Xpub};
 
@@ -31,6 +36,8 @@ use crate::bip32::{ChildNumber, KeyOrigin, RelativeDerivationPath, Xpub};
 /// Hardened steps and wildcards are valid syntax, but cannot be derived from an extended
 /// public key alone. Display uses lowercase hex and `'` for hardening. With `serde`, both
 /// human-readable and binary formats use this canonical string.
+///
+/// Use [`Self::resolve`] to obtain a [`DefinitePublicKeyExpression`] and its concrete public key.
 ///
 /// # Examples
 ///
@@ -123,6 +130,36 @@ impl<'a> Arbitrary<'a> for KeyExpressionWildcard {
 }
 
 impl PublicKeyExpression {
+    /// Returns whether this expression denotes an x-only key.
+    pub fn is_x_only(&self) -> bool { matches!(self, Self::XOnly { .. }) }
+
+    /// Returns whether this expression denotes an uncompressed public key.
+    pub fn is_uncompressed(&self) -> bool {
+        matches!(self, Self::Full { key, .. } if !key.compressed())
+    }
+
+    /// Returns the number of derivation paths: one for an extended key (even with an empty
+    /// suffix), zero for a full or x-only key.
+    pub fn num_derivation_paths(&self) -> usize { usize::from(self.derivation_path().is_some()) }
+
+    /// Returns the final wildcard, or [`KeyExpressionWildcard::None`] for a fixed key.
+    pub fn wildcard(&self) -> KeyExpressionWildcard {
+        match self {
+            Self::Full { .. } | Self::XOnly { .. } => KeyExpressionWildcard::None,
+            Self::Xpub { wildcard, .. } => *wildcard,
+        }
+    }
+
+    /// Returns the fixed suffix after the extended key, excluding the origin and wildcard.
+    ///
+    /// Returns `None` for a full or x-only key and an empty path for a bare extended key.
+    pub fn derivation_path(&self) -> Option<&RelativeDerivationPath> {
+        match self {
+            Self::Full { .. } | Self::XOnly { .. } => None,
+            Self::Xpub { derivation_path, .. } => Some(derivation_path),
+        }
+    }
+
     /// Returns the claimed derivation origin, if provided.
     pub fn origin(&self) -> Option<&KeyOrigin> {
         match self {
@@ -317,8 +354,11 @@ mod tests {
 
     use network::NetworkKind;
 
-    use super::{KeyExpressionWildcard, ParsePublicKeyExpressionError, PublicKeyExpression};
-    use crate::bip32::{Xpriv, Xpub, XpubParts};
+    use super::{
+        DerivedPublicKey, KeyExpressionWildcard, ParsePublicKeyExpressionError,
+        PublicKeyExpression, ResolvePublicKeyExpressionError,
+    };
+    use crate::bip32::{ChildNumber, DeriveXpubError, Xpriv, Xpub, XpubParts};
 
     // These fixtures encode the secp256k1 generator from SEC 2 §2.4.1 and its negation.
     // https://www.secg.org/sec2-v2.pdf#page=13
@@ -332,6 +372,151 @@ mod tests {
         "xpub661MyMwAqRbcFtXgS5sYJABqqG9YLmC4Q1Rdap9gSE8NqtwybGhePY2gZ29ES",
         "FjqJoCu1Rupje8YtGqsefD265TMg7usUDFdp6W1EGMcet8",
     );
+
+    // BIP-0032 test vector 1, m/0'/1/2'.
+    const NONMASTER_XPUB: &str = concat!(
+        "xpub6D4BDPcP2GT577Vvch3R8wDkScZWzQzMMUm3PWbmWvVJrZwQY4VUNgqFJPMM",
+        "3No2dFDFGTsxxpG5uJh7n7epu4trkrX7x7DogT5Uv6fcLW5",
+    );
+
+    #[test]
+    fn definite_single_keys_preserve_representation() {
+        for raw in [COMPRESSED, ODD_COMPRESSED, UNCOMPRESSED, X_ONLY] {
+            let expr = format!("[d34db33f/84h/1]{raw}").parse::<PublicKeyExpression>().unwrap();
+            assert_eq!(expr.is_uncompressed(), raw == UNCOMPRESSED);
+            assert_eq!(expr.is_x_only(), raw == X_ONLY);
+            assert_eq!(expr.num_derivation_paths(), 0);
+            assert_eq!(expr.wildcard(), KeyExpressionWildcard::None);
+            assert!(expr.derivation_path().is_none());
+
+            let expected = if raw == X_ONLY {
+                DerivedPublicKey::XOnly(raw.parse().unwrap())
+            } else {
+                DerivedPublicKey::Full(raw.parse().unwrap())
+            };
+            let definite = expr.clone().resolve(Some(u32::MAX)).unwrap();
+            assert_eq!(definite.public_key(), expected);
+            assert_eq!(definite.effective_origin().as_ref(), expr.origin());
+            assert_eq!(definite.into_expression(), expr);
+        }
+
+        let bare = X_ONLY.parse::<PublicKeyExpression>().unwrap();
+        let definite = bare.resolve(None).unwrap();
+        assert!(definite.effective_origin().is_none());
+        assert!(definite.effective_derivation_path().is_empty());
+    }
+
+    #[test]
+    fn definite_xpub_preserves_origin_and_appends_index_once() {
+        // BIP-0032 test vector 1, m/0'/1/2'/2/1000000000.
+        let input = format!("[3442193e/0h/1/2h]{NONMASTER_XPUB}/2/*");
+        let expr = input.parse::<PublicKeyExpression>().unwrap();
+        assert_eq!(expr.wildcard(), KeyExpressionWildcard::Unhardened);
+        assert_eq!(expr.derivation_path().unwrap().to_u32_vec(), [2]);
+        assert_eq!(expr.num_derivation_paths(), 1);
+        assert!(!expr.is_uncompressed());
+        assert!(!expr.is_x_only());
+
+        let definite = expr.resolve(Some(1_000_000_000)).unwrap();
+        let child = "022a471424da5e657499d1ff51cb43c47481a03b1e77f951fe64cec9f5a48f7011";
+        assert_eq!(definite.public_key(), DerivedPublicKey::Full(child.parse().unwrap()));
+        let indexed = definite.as_expression();
+        assert_eq!(indexed.wildcard(), KeyExpressionWildcard::None);
+        assert_eq!(indexed.derivation_path().unwrap().to_u32_vec(), [2, 1_000_000_000]);
+        assert_eq!(indexed.origin().unwrap().path.to_string(), "0'/1/2'");
+        assert_eq!(indexed.to_string(), format!("[3442193e/0'/1/2']{NONMASTER_XPUB}/2/1000000000"));
+        let origin = definite.effective_origin().unwrap();
+        assert_eq!(origin.fingerprint.to_string(), "3442193e");
+        assert_eq!(origin.path.to_u32_vec(), [0x8000_0000, 1, 0x8000_0002, 2, 1_000_000_000]);
+
+        // Applying an index to a fixed key in a mixed descriptor leaves the expression intact.
+        assert_eq!(indexed.clone().resolve(Some(u32::MAX)).unwrap(), definite);
+        assert_eq!(indexed.clone().resolve(None).unwrap(), definite);
+    }
+
+    #[test]
+    fn definite_nonmaster_without_origin_has_only_relative_suffix() {
+        let expr = format!("{NONMASTER_XPUB}/2/*").parse::<PublicKeyExpression>().unwrap();
+        let definite = expr.resolve(Some(7)).unwrap();
+        assert!(definite.as_expression().origin().is_none());
+        assert!(definite.effective_origin().is_none());
+        assert_eq!(definite.effective_derivation_path().to_u32_vec(), [2, 7]);
+    }
+
+    #[test]
+    fn definite_normal_wildcard_index_boundaries() {
+        let expr = format!("{XPUB}/*").parse::<PublicKeyExpression>().unwrap();
+        let master = XPUB.parse::<Xpub>().unwrap();
+        for index in [0, 0x7fff_ffff] {
+            let definite = expr.clone().resolve(Some(index)).unwrap();
+            let child = master.derive_child(ChildNumber::from_normal_idx(index).unwrap()).unwrap();
+            assert_eq!(definite.public_key(), DerivedPublicKey::Full(child.to_public_key().into()));
+            assert!(definite.as_expression().origin().is_none());
+            let effective = definite.effective_origin().unwrap();
+            assert_eq!(effective.fingerprint.to_string(), "3442193e");
+            assert_eq!(effective.path.to_u32_vec(), [index]);
+        }
+        for index in [0x8000_0000, u32::MAX] {
+            assert!(matches!(
+                expr.clone().resolve(Some(index)),
+                Err(ResolvePublicKeyExpressionError::IndexOutOfRange(e)) if e.index == index
+            ));
+        }
+    }
+
+    #[test]
+    fn definite_rejects_wildcards_and_hardened_public_derivation() {
+        use ResolvePublicKeyExpressionError as Error;
+
+        let ranged = format!("{XPUB}/*").parse::<PublicKeyExpression>().unwrap();
+        assert_eq!(ranged.resolve(None), Err(Error::UnresolvedWildcard));
+        for suffix in ["/*h", "/0/*'"] {
+            let expr = format!("{XPUB}{suffix}").parse::<PublicKeyExpression>().unwrap();
+            assert_eq!(expr.clone().resolve(None), Err(Error::HardenedWildcard));
+            assert_eq!(expr.resolve(Some(0)), Err(Error::HardenedWildcard));
+        }
+        for suffix in ["/0h", "/1/2'/3", "/0h/*"] {
+            let expr = format!("{XPUB}{suffix}").parse::<PublicKeyExpression>().unwrap();
+            assert!(expr.check_derivation_depth().is_ok());
+            assert!(matches!(
+                expr.resolve(Some(7)),
+                Err(Error::DeriveXpub(DeriveXpubError::CannotDeriveHardenedChild(_)))
+            ));
+        }
+    }
+
+    #[test]
+    fn definite_depth_counts_suffix_and_wildcard_but_not_origin() {
+        let xpub = XPUB.parse::<Xpub>().unwrap();
+        let at_depth = |depth| Xpub::from_parts(XpubParts { depth, ..xpub.to_parts() }).unwrap();
+
+        for (depth, suffix) in [(253, "/7/*"), (254, "/7"), (254, "/*"), (255, "")] {
+            let input = format!("[d34db33f/1h/2h/3h]{}{suffix}", at_depth(depth));
+            let expr = input.parse::<PublicKeyExpression>().unwrap();
+            assert!(expr.check_derivation_depth().is_ok());
+            let definite = expr.resolve(Some(0)).unwrap();
+            let path = definite.as_expression().derivation_path().unwrap();
+            assert_eq!(path.len(), usize::from(255 - depth));
+            let expected = at_depth(depth).derive_from_path(path).unwrap().to_public_key();
+            assert_eq!(definite.public_key(), DerivedPublicKey::Full(expected.into()));
+        }
+
+        for (depth, suffix) in [(254, "/7/*"), (255, "/*"), (255, "/7")] {
+            let input = format!("{}{suffix}", at_depth(depth));
+            let expr = input.parse::<PublicKeyExpression>().unwrap();
+            assert!(expr.check_derivation_depth().is_err());
+            assert!(matches!(
+                expr.resolve(Some(0)),
+                Err(ResolvePublicKeyExpressionError::DeriveXpub(
+                    DeriveXpubError::MaximumDepthExceeded(_)
+                ))
+            ));
+        }
+        let long = format!("{XPUB}{}", "/0".repeat(256)).parse::<PublicKeyExpression>().unwrap();
+        assert!(long.resolve(None).is_err());
+        let hardened = format!("{}/*h", at_depth(255)).parse::<PublicKeyExpression>().unwrap();
+        assert!(hardened.check_derivation_depth().is_err());
+    }
 
     #[test]
     fn roundtrips_preserve_key_form_and_origin() {

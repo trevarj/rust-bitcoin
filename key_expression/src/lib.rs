@@ -47,5 +47,6 @@ mod key_expression;
 #[cfg(feature = "alloc")]
 #[doc(inline)]
 pub use self::key_expression::{
-    KeyExpressionWildcard, ParsePublicKeyExpressionError, PublicKeyExpression,
+    DefinitePublicKeyExpression, DerivedPublicKey, KeyExpressionWildcard,
+    ParsePublicKeyExpressionError, PublicKeyExpression, ResolvePublicKeyExpressionError,
 };
